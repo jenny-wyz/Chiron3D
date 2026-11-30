@@ -2,7 +2,8 @@ import torch
 import pytorch_lightning as pl
 from torch.optim.lr_scheduler import LinearLR, SequentialLR
 from src.models.dataset.genomic_dataset import GenomicDataset
-from src.models.training.utils import get_learnable_params, get_model
+from src.models.training.utils import get_learnable_params, get_model, tad_radii_bins
+from src.models.model.tad_head import insulation_target, masked_pearson
 from einops import rearrange
 import os
 import numpy as np
@@ -44,6 +45,13 @@ class TrainModule(pl.LightningModule):
             else:
                 print(f"[TrainModule] WARNING: {dw} not found; training WITHOUT distance weights")
         self._last_preview_epoch = -1
+        # v7a: TAD head settings (None = head off, everything below is skipped)
+        self.tad_bins = tad_radii_bins(args)
+        self.tad_smooth = max(1, int(getattr(args, 'tad_smooth_bp', 100000)) // int(args.resolution))
+        self._tad_loss = self._tad_r = None
+        if self.tad_bins:
+            print(f'[TrainModule] TAD head on: radii {self.tad_bins} bins, '
+                  f'weight {getattr(args, "tad_weight", 5.0)}, smooth +-{self.tad_smooth} bins')
         # validation insulation metric: expected profile to add back for --oe-target runs
         self.register_buffer('val_expected_2d', None, persistent=False)
         if getattr(args, 'oe_target', False):
@@ -89,6 +97,17 @@ class TrainModule(pl.LightningModule):
                     if not np.isnan(r_spearman):
                         self._val_spearmans.append(float(r_spearman))
 
+    def _add_tad(self, total, mat, batch):
+        """v7a: add weight * MSE(head track, insulation track of the target map). No-op when head is off."""
+        if not self.tad_bins:
+            return total
+        pred = self.model.last_tad.float()                       # (B, R, N), set by the forward just done
+        target, valid = insulation_target(mat, batch['mask'].to(mat.device), self.tad_bins, self.tad_smooth)
+        loss_tad = (((pred - target) ** 2) * valid).sum() / valid.sum().clamp(min=1)
+        self._tad_loss = loss_tad.detach()
+        self._tad_r = masked_pearson(pred.detach(), target, valid)
+        return total + float(getattr(self.args, 'tad_weight', 5.0)) * loss_tad
+
     def _compute_loss(self, outputs, mat, batch):
         """Returns (total, loss_map, loss_loop). Reduces to v2/v3a when no loop head."""
         mask = batch["mask"].to(outputs.device)
@@ -102,7 +121,7 @@ class TrainModule(pl.LightningModule):
         loss_map = (((pred_map - mat) ** 2) * mask).sum() / mask.sum().clamp(min=1)
         if pred_loop is None:
             zero = torch.zeros((), device=outputs.device)
-            return loss_map, loss_map, zero
+            return self._add_tad(loss_map, mat, batch), loss_map, zero
 
         loss_loop = sigmoid_focal_loss(pred_loop, batch["loop_hm"].to(outputs.device),
                                        alpha=float(getattr(self.args, "loop_alpha", 0.999)),
@@ -120,7 +139,7 @@ class TrainModule(pl.LightningModule):
             if pos.any():
                 self.log("loop_p_pos", p[pos].mean(), prog_bar=True)
             
-        return loss_map + w * loss_loop, loss_map, loss_loop
+        return self._add_tad(loss_map + w * loss_loop, mat, batch), loss_map, loss_loop
 
     def _map_channel(self, outputs):
         return outputs[:, 0] if getattr(self.args, "loop_file", None) else outputs
@@ -135,6 +154,8 @@ class TrainModule(pl.LightningModule):
         metrics = {'train_step_loss': loss,
                    'train_step_map': loss_map,
                    'train_step_loop': loss_loop}
+        if self.tad_bins:
+            metrics['train_step_tad'] = self._tad_loss
         self.log_dict(metrics, batch_size=inputs.shape[0], prog_bar=True)
         return loss
 
@@ -156,7 +177,12 @@ class TrainModule(pl.LightningModule):
     def _shared_eval_step(self, batch, batch_idx):
         inputs, mat = self.proc_batch(batch)
         outputs = self(inputs)
-        loss, _, _ = self._compute_loss(outputs, mat, batch)
+        loss, loss_map, _ = self._compute_loss(outputs, mat, batch)
+        if self.tad_bins:                                        # v7a: per-epoch validation curves
+            m = {'val_map_loss': loss_map, 'val_tad_loss': self._tad_loss}
+            if torch.isfinite(self._tad_r):
+                m['val_tad_r'] = self._tad_r
+            self.log_dict(m, on_step=False, on_epoch=True, sync_dist=True, batch_size=inputs.shape[0])
         return loss
 
     def training_epoch_end(self, step_outputs):

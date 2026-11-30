@@ -91,6 +91,13 @@ def init_parser():
     parser.add_argument('--loop-weight', dest='loop_weight', type=float, default=50.0,
                         help='weight on the focal loop loss')
     parser.add_argument('--loop-alpha', dest='loop_alpha', type=float, default=0.999)
+    # v7a: TAD head
+    parser.add_argument('--tad-radii', dest='tad_radii', type=int, nargs='+', default=None,
+                        help='v7a: enable the TAD head; insulation radii in bp, e.g. 8000 4000')
+    parser.add_argument('--tad-weight', dest='tad_weight', type=float, default=5.0,
+                        help='v7a: weight of the insulation-track MSE in the total loss')
+    parser.add_argument('--tad-smooth-bp', dest='tad_smooth_bp', type=int, default=100000,
+                        help='v7a: half-window of the running mean removed from the target track')
 
     args = parser.parse_args(args=None if sys.argv[1:] else ['--help'])
     if getattr(args, 'borzoi', False):

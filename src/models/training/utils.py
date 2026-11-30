@@ -63,6 +63,17 @@ def set_lora(model):
     return model
 
 
+def tad_radii_bins(args):
+    """--tad-radii (bp) -> tuple of radii in bins, or None when the TAD head is off."""
+    radii = getattr(args, 'tad_radii', None)
+    if not radii:
+        return None
+    assert all(r % args.resolution == 0 and r > 0 for r in radii), \
+        f'--tad-radii {radii} must be positive multiples of --resolution {args.resolution}'
+    assert getattr(args, 'trunk', None) == 'dcnn', 'the TAD head is implemented for --trunk dcnn only'
+    return tuple(int(r // args.resolution) for r in radii)
+
+
 def get_model(args):
     trunk = getattr(args, 'trunk', 'borzoi' if args.borzoi else 'corigami')
     if trunk == 'borzoi':
@@ -86,7 +97,8 @@ def get_model(args):
                               resolution=args.resolution, n_bins=args.n_bins,
                               flank=args.flank, asap_ckpt=args.asap_ckpt,
                               loop_head=bool(getattr(args, 'loop_file', None)),
-                              pool_mode=getattr(args, 'pool', 'mean'))
+                              pool_mode=getattr(args, 'pool', 'mean'),
+                              tad_radii_bins=tad_radii_bins(args))
         replace_bn_with_groupnorm(model.attn)        # head only
         replace_bn_with_groupnorm(model.decoder)     # NEVER the root
         return model

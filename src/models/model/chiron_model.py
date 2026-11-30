@@ -121,6 +121,7 @@ class ResidualDownBlock(nn.Module):
 
 
 from src.models.model.dcnn_trunk import DCNNTrunk
+from src.models.model.tad_head import TADHead
 
 
 class Chiron3D_DCNN(nn.Module):
@@ -128,7 +129,8 @@ class Chiron3D_DCNN(nn.Module):
     TRUNK_BIN = 2      # bp per trunk position (stem conv + MaxPool1d(2))
 
     def __init__(self, mid_hidden=128, resolution=400, n_bins=256,
-                 flank=1024, asap_ckpt=None, dropout=0.1, loop_head=False, pool_mode='mean'):
+                 flank=1024, asap_ckpt=None, dropout=0.1, loop_head=False, pool_mode='mean',
+                 tad_radii_bins=None):
         super().__init__()
         assert pool_mode in ('mean', 'max', 'meanmax'), pool_mode
         self.pool_mode = pool_mode
@@ -156,6 +158,9 @@ class Chiron3D_DCNN(nn.Module):
         self.projector = nn.Conv1d(proj_in, mid_hidden, kernel_size=1, bias=True)
 
         self.attn = blocks.AttnModuleSmall(hidden=mid_hidden, record_attn=False)
+        # v7a: optional 1D head predicting the insulation track (one channel per radius)
+        self.tad_head = TADHead(mid_hidden, n_out=len(tad_radii_bins)) if tad_radii_bins else None
+        self.last_tad = None            # (B, R, N) from the latest forward; read by the training module
         self.loop_head = bool(loop_head)
         self.decoder = blocks.Decoder(mid_hidden * 2, hidden=128, num_blocks=8, grad_ckpt=True,
                                       out_channels=2 if loop_head else 1)
@@ -186,7 +191,8 @@ class Chiron3D_DCNN(nn.Module):
             x = self.projector(x)
         x = move_feature_forward(x)
         x = self.attn(x)
-        x = move_feature_forward(x)
+        x = move_feature_forward(x)               # (B, 128, N) bin embeddings
+        self.last_tad = self.tad_head(x) if self.tad_head is not None else None   # v7a
         x = diagonalize_small(x)
         x = self.decoder(x)                       # (B, C, N, N)
         return x if self.loop_head else x[:, 0]   # (B, 2, N, N) or (B, N, N)

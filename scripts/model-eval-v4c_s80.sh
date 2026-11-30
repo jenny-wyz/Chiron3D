@@ -2,10 +2,10 @@
 
 #SBATCH -p gpu
 #SBATCH --gres=gpu:rtx4090:1
-#SBATCH --job-name=v4c80_3R_eval
-#SBATCH --output=v4c80_3R_eval.output.txt
-#SBATCH --time=05:00:00
-#SBATCH --mem=128G
+#SBATCH --job-name=v4c80_2L_eval
+#SBATCH --output=v4c80_2L_eval.output.txt
+#SBATCH --time=01:30:00
+#SBATCH --mem=100G
 
 echo "JOB STARTED at: $(date)"
 echo "Running on node: $(hostname)"
@@ -38,7 +38,7 @@ python3 -c "import torch;print(torch.cuda.is_available(), torch.cuda.device_coun
 #   --dump-matrices dump_dcnn_v4c_s95_chrX
 
 
-# DCNN, rez 800, nbins 654 ---------------------v4c s80 3R------------------------
+# DCNN, rez 800, nbins 654 ---------------------v4c s80 2L------------------------
 
 python3 -m src.models.evaluation.evaluation \
   --regions-file data/windows_dm6_C523200_f1024.bed \
@@ -48,8 +48,8 @@ python3 -m src.models.evaluation.evaluation \
   --ckpt-path checkpoints_dcnn_v4c_s80/models/epoch=39-step=3280.ckpt \
   --resolution 800 --n-bins 654 \
   --trunk dcnn --flank 1024 \
-  --test-chroms chr3R \
-  --dump-matrices dump_dcnn_v4c_s80_chr3R
+  --test-chroms chr2L \
+  --dump-matrices dump_dcnn_v4c_s80_chr2L
 
 
 # python3 scripts/eval_bands_masked.py dump_dcnn_v4b_chrX

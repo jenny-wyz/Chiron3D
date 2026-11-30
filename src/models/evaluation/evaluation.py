@@ -162,6 +162,7 @@ def main():
 
         xs, ys = {}, {}
         dump_pred, dump_obs, dump_chr, dump_start, dump_end, dump_mask = [], [], [], [], [], []
+        dump_tad = []                                            # v7a: head track per window
         for batch in tqdm(dl, total=len(dl)):
             test_input = batch["sequence"]
             test_input = test_input.to(device)
@@ -177,6 +178,7 @@ def main():
                 if expected_2d is not None:
                     output = output + expected_2d
                 output = torch.clamp(output, min=0)
+                tad_out = getattr(getattr(model, 'model', None), 'last_tad', None)   # v7a: (B, R, N) or None
 
             for k, (out, true) in enumerate(zip(output, batch["matrix"])):
                 out = out.cpu()  # Move output to CPU
@@ -196,6 +198,8 @@ def main():
                     dump_chr.append(str(batch["chr"][k]))
                     dump_start.append(int(batch["region_start"][k]))
                     dump_end.append(int(batch["region_end"][k]))
+                    if tad_out is not None:
+                        dump_tad.append(tad_out[k].float().cpu().numpy())
 
                 r_p, r_s = insulation_corr_interior(out, true, res=args.resolution,
                                                     radius=args.insulation_radius)
@@ -241,6 +245,8 @@ def main():
                 region_end=np.asarray(dump_end, np.int64),
                 resolution=np.int64(args.resolution),
                 n_bins=np.int64(P.shape[-1]),
+                **({'tad_pred': np.stack(dump_tad).astype(np.float32),
+                    'tad_radii_bp': np.asarray(getattr(ck, 'tad_radii', []), np.int64)} if dump_tad else {}),
             )
             print(f"[eval] wrote {mpath}  pred={P.shape}  obs={O.shape}")
 
