@@ -57,6 +57,16 @@ def init_parser():
     parser.add_argument('--flank', dest='flank', type=int, default=1024,
                         help='bp of context each side for local trunks (ignored by borzoi)')
     parser.add_argument('--asap-ckpt', dest='asap_ckpt', default=None)
+    # v7 recipe
+    parser.add_argument('--trunk-norm', dest='trunk_norm', default='bn', choices=['bn', 'gn'],
+                        help='v7: gn replaces BatchNorm in the DCNN trunk by GroupNorm(1, C)')
+    parser.add_argument('--sched', dest='sched', default='plateau', choices=['plateau', 'cosine'],
+                        help='v7: cosine = warmup + cosine decay to 1%% of the LR at --max-epochs')
+    parser.add_argument('--warmup-epochs', dest='warmup_epochs', type=int, default=2)
+    parser.add_argument('--weight-decay', dest='weight_decay', type=float, default=1e-5,
+                        help='v7: AdamW weight decay on weight matrices')
+    parser.add_argument('--shift-bins', dest='shift_bins', type=int, default=9,
+                        help='v7: random training shift of the window, in bins (each side)')
     # v6b: tower trunk
     parser.add_argument('--tower-blocks', dest='tower_blocks', type=int, default=8,
                         help='v6b: number of dilated residual blocks at 32 bp')
@@ -91,6 +101,14 @@ def init_parser():
     parser.add_argument('--loop-weight', dest='loop_weight', type=float, default=50.0,
                         help='weight on the focal loop loss')
     parser.add_argument('--loop-alpha', dest='loop_alpha', type=float, default=0.999)
+    # v8: second tissue as an auxiliary target (channel 1)
+    parser.add_argument('--aux-cool', dest='aux_cool', default=None,
+                        help='v8: balanced cooler of a second tissue at the same resolution')
+    parser.add_argument('--aux-matrix-scale', dest='aux_matrix_scale', type=float, default=1.0)
+    parser.add_argument('--aux-expected-file', dest='aux_expected_file', default=None)
+    parser.add_argument('--aux-bad-bins-file', dest='aux_bad_bins_file', default=None)
+    parser.add_argument('--aux-weight', dest='aux_weight', type=float, default=1.0,
+                        help='v8: weight of the second-tissue loss')
     # v7a: TAD head
     parser.add_argument('--tad-radii', dest='tad_radii', type=int, nargs='+', default=None,
                         help='v7a: enable the TAD head; insulation radii in bp, e.g. 8000 4000')
@@ -139,6 +157,8 @@ def init_training(args):
         pl_trainer.fit(pl_module, trainloader, valloader)
 
     best_ckpt_path = checkpoint_callback.best_model_path
+    if not pl_trainer.is_global_zero:
+        return                                   # only the main process reports
     if best_ckpt_path:
         print(f"Training finished. Best checkpoint (lowest val_loss) is:\n {best_ckpt_path}")
     else:

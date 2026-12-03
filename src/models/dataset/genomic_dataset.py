@@ -15,7 +15,8 @@ class GenomicDataset(Dataset):
     def __init__(self, regions_file_path, cool_file_path, fasta_dir, genomic_feature_path=None,
                  mode="train", val_chroms=None, test_chroms=None, use_pretrained_backbone=False,
                  use_aug=False, resolution=400, n_bins=256, flank=None, oe_target=False,
-                 loop_file=None, balance=False, matrix_scale=1.0, expected_file=None, bad_bins_file=None):
+                 loop_file=None, balance=False, matrix_scale=1.0, expected_file=None, bad_bins_file=None,
+                 aux_cool_path=None, aux_matrix_scale=1.0, aux_expected_file=None, aux_bad_bins_file=None, shift_bins=9):
         """
         Args:
             regions_file_path (str): Path to the .bed file with the genomic regions.
@@ -52,6 +53,7 @@ class GenomicDataset(Dataset):
         assert self.flank >= 0 and self.input_width % 2 == 0
 
         self.use_aug = use_aug
+        self.shift_bins = int(shift_bins)   # v7
         self.use_pretrained_backbone = use_pretrained_backbone
         self.dna_channels = 4 if use_pretrained_backbone else 5
 
@@ -74,6 +76,28 @@ class GenomicDataset(Dataset):
             self.bad_bins = {"chrom": z["chrom"], "start": z["start"], "bad": z["bad"]}
             print(f"[GenomicDataset] mode={mode} balance={self.balance} scale={self.matrix_scale:g} "
                   f"oe_target={oe_target} expected={expected_file} bad_bins={bad_bins_file}")
+
+        # v8: optional second tissue (same windows, same transform, own expected and bad bins)
+        self.aux_cool = None
+        if aux_cool_path:
+            assert self.balance, 'v8 aux target needs --balance'
+            assert aux_bad_bins_file, 'v8 aux target needs --aux-bad-bins-file'
+            self.aux_cool = cooler.Cooler(aux_cool_path)
+            assert self.aux_cool.binsize == self.resolution, (
+                f'aux cooler bin size {self.aux_cool.binsize} != resolution {self.resolution}')
+            self.aux_matrix_scale = float(aux_matrix_scale)
+            self._aux_chroms = set(self.aux_cool.chromnames)
+            z = np.load(aux_bad_bins_file, allow_pickle=True)
+            self.aux_bad_bins = {'chrom': z['chrom'], 'start': z['start'], 'bad': z['bad']}
+            self.aux_expected_2d = None
+            if oe_target:
+                assert aux_expected_file, 'v8 aux target with --oe-target needs --aux-expected-file'
+                prof2 = np.load(aux_expected_file)
+                assert len(prof2) >= self.n_bins, f'{aux_expected_file} too short'
+                d2 = np.abs(np.arange(self.n_bins)[:, None] - np.arange(self.n_bins)[None, :])
+                self.aux_expected_2d = torch.tensor(prof2[d2], dtype=torch.float32)
+            print(f'[GenomicDataset] mode={mode} AUX target {aux_cool_path} scale={self.aux_matrix_scale:g} '
+                  f'expected={aux_expected_file} bad_bins={aux_bad_bins_file}')
 
         self.loops = None
         if loop_file:
@@ -168,6 +192,22 @@ class GenomicDataset(Dataset):
         else:
             output["mask"] = torch.ones(self.n_bins, self.n_bins)
 
+        if self.aux_cool is not None:                       # v8: second tissue, same window
+            c2 = output['chr'] if output['chr'] in self._aux_chroms else output['chr'][3:]
+            m2 = get_matrix(self.aux_cool, c2, target_start, target_end,
+                            balance=True, matrix_scale=self.aux_matrix_scale)
+            assert m2.shape == (self.n_bins, self.n_bins), f'aux matrix {tuple(m2.shape)}'
+            if self.aux_expected_2d is not None:
+                m2 = m2 - self.aux_expected_2d
+            bb2 = self.aux_bad_bins
+            sel2 = ((bb2['chrom'] == output['chr']) &
+                    (bb2['start'] >= target_start) & (bb2['start'] < target_end))
+            good2 = torch.ones(self.n_bins, dtype=torch.float32)
+            idx2 = (bb2['start'][sel2] - target_start) // self.resolution
+            good2[idx2[bb2['bad'][sel2]]] = 0.0
+            output['matrix2'] = m2
+            output['mask2'] = good2[:, None] * good2[None, :]
+
         hm = torch.zeros(self.n_bins, self.n_bins)
         if self.loops is not None:
             sub = self.loops[(self.loops.chr == output["chr"]) &
@@ -188,8 +228,8 @@ class GenomicDataset(Dataset):
             features.append(get_feature(file_path, output['chr'], win_start, win_end))
         features_tensor = torch.cat(features, dim=0) if features else None
 
-        if self.use_aug:
-            sequence, features_tensor, matrix = reverse_complement(sequence, features_tensor, matrix, chance=0.5)
+        # if self.use_aug:
+        #     sequence, features_tensor, matrix = reverse_complement(sequence, features_tensor, matrix, chance=0.5)
 
         if features_tensor is not None:
             output["features"] = features_tensor
@@ -210,7 +250,7 @@ class GenomicDataset(Dataset):
         if self.mode == "train":
             output["region_start"], output["region_end"] = shift_aug(
                 chrom_len, output["region_start"], output["region_end"],
-                resolution=self.resolution, flank=self.flank)
+                resolution=self.resolution, flank=self.flank, shift_bins=self.shift_bins)
 
         output = self.build_output(chrom, output)
         if self.mode == "train" and self.use_aug:

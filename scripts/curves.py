@@ -8,11 +8,19 @@ Usage (from the repo root):
 import glob, os, sys
 import pandas as pd
 
-for run in sys.argv[1:]:
+ALL = "--all-versions" in sys.argv          # default: only the newest run in each folder
+for run in [a for a in sys.argv[1:] if not a.startswith("--")]:
     files = sorted(glob.glob(os.path.join(run, "csv", "**", "metrics.csv"), recursive=True))
     if not files:
         print(f"{run}: no metrics.csv found"); continue
+    if len(files) > 1 and not ALL:
+        newest = max(files, key=os.path.getmtime)
+        print(f"[{run}] {len(files)} runs logged in this folder; showing only the newest: {os.path.dirname(newest)}")
+        files = [newest]
     df = pd.concat([pd.read_csv(f) for f in files])
+    if "step" in df.columns and df["epoch"].isna().any():   # LR-monitor rows carry no epoch: take it from the next row
+        df = df.sort_values("step", kind="stable")
+        df["epoch"] = df["epoch"].bfill().ffill()
     lr_cols = [c for c in df.columns if c.startswith("lr-")][:1]
     cols = [c for c in ("train_loss", "val_loss", "pearson_corr_val") if c in df.columns] + lr_cols
     last_valid = lambda s: s.dropna().iloc[-1] if s.notna().any() else float("nan")
@@ -25,4 +33,4 @@ for run in sys.argv[1:]:
     for ep, row in g.iterrows():
         gap = row["train_loss"] - row["val_loss"] if {"train_loss", "val_loss"} <= set(cols) else float("nan")
         flag = "  <- best" if ep == best else ""
-        print(f"{int(ep):>5} " + " ".join(f"{row[c]:16.4f}" for c in cols) + f" {gap:+14.4f}{flag}")
+        print(f"{int(ep):>5} " + " ".join((f"{row[c]:16.1e}" if c.startswith("lr-") else f"{row[c]:16.4f}") for c in cols) + f" {gap:+14.4f}{flag}")

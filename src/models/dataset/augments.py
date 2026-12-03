@@ -35,7 +35,7 @@ def reverse_complement_sample(output, chance=0.5):
     seq = torch.flip(output["sequence"], dims=[1])[[3, 2, 1, 0], :]
     output = dict(output)
     output["sequence"] = seq
-    for k in ("matrix", "mask", "loop_hm"):
+    for k in ("matrix", "mask", "loop_hm", "matrix2", "mask2"):
         if k in output and torch.is_tensor(output[k]):
             output[k] = torch.flip(output[k], dims=[0, 1])
     return output

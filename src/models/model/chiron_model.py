@@ -130,8 +130,10 @@ class Chiron3D_DCNN(nn.Module):
 
     def __init__(self, mid_hidden=128, resolution=400, n_bins=256,
                  flank=1024, asap_ckpt=None, dropout=0.1, loop_head=False, pool_mode='mean',
-                 tad_radii_bins=None):
+                 tad_radii_bins=None, aux_head=False):
         super().__init__()
+        self.aux_head = bool(aux_head)                  # v8: extra decoder channel for a second tissue
+        assert not (self.aux_head and loop_head), 'v8 aux channel and the v3b loop channel cannot be combined'
         assert pool_mode in ('mean', 'max', 'meanmax'), pool_mode
         self.pool_mode = pool_mode
 
@@ -163,7 +165,7 @@ class Chiron3D_DCNN(nn.Module):
         self.last_tad = None            # (B, R, N) from the latest forward; read by the training module
         self.loop_head = bool(loop_head)
         self.decoder = blocks.Decoder(mid_hidden * 2, hidden=128, num_blocks=8, grad_ckpt=True,
-                                      out_channels=2 if loop_head else 1)
+                                      out_channels=1 + int(bool(loop_head)) + int(self.aux_head))
         if self.loop_head:
             import math
             with torch.no_grad():
@@ -195,4 +197,4 @@ class Chiron3D_DCNN(nn.Module):
         self.last_tad = self.tad_head(x) if self.tad_head is not None else None   # v7a
         x = diagonalize_small(x)
         x = self.decoder(x)                       # (B, C, N, N)
-        return x if self.loop_head else x[:, 0]   # (B, 2, N, N) or (B, N, N)
+        return x if (self.loop_head or self.aux_head) else x[:, 0]   # (B, 2, N, N) or (B, N, N)

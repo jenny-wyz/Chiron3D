@@ -172,7 +172,7 @@ def main():
 
             with torch.no_grad():
                 output = model(test_input)
-                if getattr(ck, 'loop_file', None) or args.loop_file:
+                if getattr(ck, 'loop_file', None) or args.loop_file or getattr(ck, 'aux_cool', None):
                     loop_logits = output[:, 1]          # keep if want to dump it
                     output = output[:, 0]
                 if expected_2d is not None:

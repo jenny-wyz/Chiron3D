@@ -61,6 +61,13 @@ class TrainModule(pl.LightningModule):
             idx = np.abs(np.arange(args.n_bins)[:, None] - np.arange(args.n_bins)[None, :])
             self.register_buffer('val_expected_2d', torch.tensor(prof[idx], dtype=torch.float32), persistent=False)
             print(f'[TrainModule] val insulation metric adds expected back from {ef}')
+        # v8: second tissue as auxiliary target (decoder channel 1)
+        self.aux_on = bool(getattr(args, 'aux_cool', None))
+        self.aux_w = float(getattr(args, 'aux_weight', 1.0))
+        self._aux_loss = None
+        if self.aux_on:
+            print(f'[TrainModule] v8 aux target on: {args.aux_cool}, weight {self.aux_w}; '
+                  f'val_loss = main (larval) part only')
 
     def forward(self, x):
         return self.model(x)
@@ -115,13 +122,24 @@ class TrainModule(pl.LightningModule):
             mask = mask * self.dist_w                # weighted, masked MSE: sum(w*err^2) / sum(w)
         if getattr(self.args, "loop_file", None):
             pred_map, pred_loop = outputs[:, 0], outputs[:, 1]
+        elif self.aux_on:                                   # v8: channel 0 larval, channel 1 aux
+            pred_map, pred_loop = outputs[:, 0], None
         else:
             pred_map, pred_loop = outputs, None
 
         loss_map = (((pred_map - mat) ** 2) * mask).sum() / mask.sum().clamp(min=1)
         if pred_loop is None:
             zero = torch.zeros((), device=outputs.device)
-            return self._add_tad(loss_map, mat, batch), loss_map, zero
+            total = loss_map
+            if self.aux_on:                                 # v8: same weighted, masked MSE on the aux tissue
+                m2 = batch['mask2'].to(outputs.device)
+                if self.dist_w is not None:
+                    m2 = m2 * self.dist_w
+                t2 = batch['matrix2'].to(outputs.device)
+                loss_aux = (((outputs[:, 1] - t2) ** 2) * m2).sum() / m2.sum().clamp(min=1)
+                self._aux_loss = loss_aux.detach()
+                total = total + self.aux_w * loss_aux
+            return self._add_tad(total, mat, batch), loss_map, zero
 
         loss_loop = sigmoid_focal_loss(pred_loop, batch["loop_hm"].to(outputs.device),
                                        alpha=float(getattr(self.args, "loop_alpha", 0.999)),
@@ -142,7 +160,7 @@ class TrainModule(pl.LightningModule):
         return self._add_tad(loss_map + w * loss_loop, mat, batch), loss_map, loss_loop
 
     def _map_channel(self, outputs):
-        return outputs[:, 0] if getattr(self.args, "loop_file", None) else outputs
+        return outputs[:, 0] if (getattr(self.args, "loop_file", None) or self.aux_on) else outputs
 
     def training_step(self, batch, batch_idx):
         inputs, mat = self.proc_batch(batch)
@@ -156,6 +174,8 @@ class TrainModule(pl.LightningModule):
                    'train_step_loop': loss_loop}
         if self.tad_bins:
             metrics['train_step_tad'] = self._tad_loss
+        if self.aux_on:
+            metrics['train_step_aux'] = self._aux_loss
         self.log_dict(metrics, batch_size=inputs.shape[0], prog_bar=True)
         return loss
 
@@ -178,6 +198,10 @@ class TrainModule(pl.LightningModule):
         inputs, mat = self.proc_batch(batch)
         outputs = self(inputs)
         loss, loss_map, _ = self._compute_loss(outputs, mat, batch)
+        if self.aux_on:                                     # v8: select / stop on the larval part only
+            self.log('val_aux_loss', self._aux_loss, on_step=False, on_epoch=True, sync_dist=True,
+                     batch_size=inputs.shape[0])
+            loss = loss - self.aux_w * self._aux_loss
         if self.tad_bins:                                        # v7a: per-epoch validation curves
             m = {'val_map_loss': loss_map, 'val_tad_loss': self._tad_loss}
             if torch.isfinite(self._tad_r):
@@ -193,7 +217,7 @@ class TrainModule(pl.LightningModule):
             'train_loss': ret_metrics['loss'] * self.args.accum,
         }
 
-        self.log_dict(metrics, prog_bar=True)
+        self.log_dict(metrics, prog_bar=True, sync_dist=True)   # same value on every GPU
 
     def validation_epoch_end(self, step_outputs):
         ret_metrics = self._shared_epoch_end(step_outputs)
@@ -206,15 +230,28 @@ class TrainModule(pl.LightningModule):
             'pearson_corr_val': torch.tensor(val_p, device=self.device),
             'spearman_corr_val': torch.tensor(val_s, device=self.device),
         }
-        self.log_dict(metrics, prog_bar=True)
+        self.log_dict(metrics, prog_bar=True, sync_dist=True)   # same value on every GPU
 
     def _shared_epoch_end(self, step_outputs):
         loss = torch.tensor(step_outputs).mean()
         return {'loss': loss}
 
     def configure_optimizers(self):
-        params = get_learnable_params(self.model, weight_decay=0)
+        params = get_learnable_params(self.model, weight_decay=float(getattr(self.args, 'weight_decay', 1e-5)))
         optimizer = torch.optim.AdamW(params)
+
+        if getattr(self.args, 'sched', 'plateau') == 'cosine':          # v7 recipe
+            n_ep = int(self.args.trainer_max_epochs)
+            n_wu = int(getattr(self.args, 'warmup_epochs', 2))
+            def lr_factor(ep):
+                if ep < n_wu:
+                    return (ep + 1) / (n_wu + 1)
+                t = min(1.0, (ep - n_wu) / max(1, n_ep - 1 - n_wu))
+                return 0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * t))
+            print(f'[configure_optimizers] cosine schedule: warmup {n_wu} epochs, 1% of LR at epoch {n_ep - 1}')
+            sched = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
+            return {'optimizer': optimizer,
+                    'lr_scheduler': {'scheduler': sched, 'interval': 'epoch', 'frequency': 1}}
 
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer,
@@ -261,6 +298,11 @@ class TrainModule(pl.LightningModule):
             matrix_scale=getattr(args, 'matrix_scale', 1.0),
             expected_file=getattr(args, 'expected_file', None),
             bad_bins_file=getattr(args, 'bad_bins_file', None),
+            shift_bins=int(getattr(args, 'shift_bins', 9)),
+            aux_cool_path=getattr(args, 'aux_cool', None),
+            aux_matrix_scale=getattr(args, 'aux_matrix_scale', 1.0),
+            aux_expected_file=getattr(args, 'aux_expected_file', None),
+            aux_bad_bins_file=getattr(args, 'aux_bad_bins_file', None),
         )
 
         return dataset

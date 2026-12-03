@@ -1,3 +1,4 @@
+import torch
 from torch import nn
 from peft import get_peft_model, LoraConfig
 from src.models.model.corigami_model import ConvTransModelSmall
@@ -25,28 +26,47 @@ def replace_bn_with_groupnorm(model):
 
 
 def get_learnable_params(model, weight_decay=1e-5):
-    # Make LoRA LR = head LR = 5e-4
+    """Head / trunk  x  decayed (weight matrices) / not decayed (biases, norm and GRN gains)."""
     adapter_lr = 5e-4
-    trunk, high_lr, no_decay = [], [], []
+    head_d, head_n, trunk_d, trunk_n = [], [], [], []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if name.startswith('trunk.') or '.trunk.' in name:
-            trunk.append(param)
-        elif len(param.shape) == 1:
-            no_decay.append(param)
+        is_trunk = name.startswith('trunk.') or '.trunk.' in name
+        is_gain = ('.grn.' in name) or ('to_logits' in name)
+        if param.ndim > 1 and not is_gain:
+            (trunk_d if is_trunk else head_d).append(param)
         else:
-            high_lr.append(param)
+            (trunk_n if is_trunk else head_n).append(param)
     groups = [
-        {'params': high_lr, 'weight_decay': 1e-5, 'lr': adapter_lr},
-        {'params': no_decay, 'weight_decay': 0, 'lr': adapter_lr},
+        {'params': head_d, 'weight_decay': weight_decay, 'lr': adapter_lr},
+        {'params': head_n, 'weight_decay': 0.0, 'lr': adapter_lr},
     ]
-    if trunk:
+    if trunk_d or trunk_n:
         from_scratch = getattr(model, 'trunk_from_scratch', True)
         trunk_lr = adapter_lr if from_scratch else 1e-4
-        print(f"[get_learnable_params] trunk group: {len(trunk)} tensors, lr={trunk_lr}")
-        groups.append({'params': trunk, 'weight_decay': 1e-5, 'lr': trunk_lr})
+        print(f"[get_learnable_params] trunk: {len(trunk_d)} decayed + {len(trunk_n)} undecayed tensors, "
+              f"lr={trunk_lr}, weight_decay={weight_decay}")
+        groups.append({'params': trunk_d, 'weight_decay': weight_decay, 'lr': trunk_lr})
+        groups.append({'params': trunk_n, 'weight_decay': 0.0, 'lr': trunk_lr})
     return groups
+
+
+def convert_bn_to_gn_keep_affine(module):
+    """BatchNorm1d -> GroupNorm(1, C), copying weight/bias (zero-initialised residual gains stay zero)."""
+    n = 0
+    for name, child in module.named_children():
+        if isinstance(child, nn.BatchNorm1d):
+            gn = nn.GroupNorm(num_groups=1, num_channels=child.num_features, eps=child.eps)
+            with torch.no_grad():
+                gn.weight.copy_(child.weight)
+                gn.bias.copy_(child.bias)
+            setattr(module, name, gn)
+            n += 1
+        else:
+            n += convert_bn_to_gn_keep_affine(child)
+    return n
+
 
 def set_lora(model):
     lora_config = LoraConfig(
@@ -98,7 +118,11 @@ def get_model(args):
                               flank=args.flank, asap_ckpt=args.asap_ckpt,
                               loop_head=bool(getattr(args, 'loop_file', None)),
                               pool_mode=getattr(args, 'pool', 'mean'),
-                              tad_radii_bins=tad_radii_bins(args))
+                              tad_radii_bins=tad_radii_bins(args),
+                              aux_head=bool(getattr(args, 'aux_cool', None)))
+        if getattr(args, 'trunk_norm', 'bn') == 'gn':
+            n_gn = convert_bn_to_gn_keep_affine(model.trunk)
+            print(f'[get_model] trunk BatchNorm -> GroupNorm: {n_gn} layers')
         replace_bn_with_groupnorm(model.attn)        # head only
         replace_bn_with_groupnorm(model.decoder)     # NEVER the root
         return model
