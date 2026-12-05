@@ -27,6 +27,9 @@ Run from the Chiron3D repo root on a GPU node (see step0e.sbatch):
      --labels /cluster/work/boeva/wangyiz/dm6chip/labels/labels_1kb.npz \
      --out results/step0e/s80
 
+--ckpt may also be a stage-1 trunk_best.pt (pretrain_trunk.py): its trunk is then run on 525,248 bp
+inputs, exactly as Chiron3D feeds it, to check that it still reads motifs at that input length.
+
 Stage 1 (features) is cached in <out>_feats.npz; rerun with the same --out to redo only the probes.
 """
 import argparse, os, sys, time
@@ -79,6 +82,25 @@ def extract(a, dev):
     if a.ckpt == "RANDOM":                            # plumbing test only
         input_width, flank, trunk = a.test_width, 1024, DCNNTrunk().to(dev).eval()
         print("[step0e] --ckpt RANDOM: no checkpoint, 'trained' trunk is random too (test mode)")
+    elif a.ckpt.endswith(".pt"):                     # a stage-1 trunk_best.pt from pretrain_trunk.py
+        ck = torch.load(a.ckpt, map_location="cpu", weights_only=False)
+        if "trunk" not in ck:
+            sys.exit(f"{a.ckpt} has no 'trunk' entry: not a pretrain_trunk.py file")
+        trunk = DCNNTrunk(use_checkpoint=False)
+        norm = ck.get("args", {}).get("trunk_norm", "bn")
+        if norm == "gn":                            # same conversion as convert_bn_to_gn_keep_affine (utils.py)
+            def to_gn(m):
+                for name, child in m.named_children():
+                    if isinstance(child, torch.nn.BatchNorm1d):
+                        setattr(m, name, torch.nn.GroupNorm(1, child.num_features, eps=child.eps))
+                    else:
+                        to_gn(child)
+            to_gn(trunk)
+        trunk.load_state_dict(ck["trunk"], strict=True)
+        trunk = trunk.to(dev).eval()
+        input_width, flank = a.test_width, 1024      # default 525,248 bp: exactly how Chiron3D feeds it
+        print(f"[step0e] pretrained trunk {a.ckpt}: norm={norm}, pretrain epoch {ck.get('epoch')}, "
+              f"input {input_width:,} bp (stage 1 used 2,024 bp)")
     else:
         torch.serialization.add_safe_globals([argparse.Namespace])
         from src.models.training.module import TrainModule
@@ -245,7 +267,8 @@ def main():
     ap.add_argument("--chroms", nargs="+", default=["chr2L", "chr2R", "chr3L", "chr3R", "chr4", "chrX"])
     ap.add_argument("--max-chunks", type=int, default=0, help="debug: only the first K chunks per chromosome")
     ap.add_argument("--redo-features", action="store_true")
-    ap.add_argument("--test-width", type=int, default=525248, help="input bp, only used with --ckpt RANDOM")
+    ap.add_argument("--test-width", type=int, default=525248,
+                    help="input bp for --ckpt RANDOM or a trunk_best.pt (default = Chiron3D's 525,248)")
     a = ap.parse_args()
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")

@@ -67,6 +67,11 @@ def init_parser():
                         help='v7: AdamW weight decay on weight matrices')
     parser.add_argument('--shift-bins', dest='shift_bins', type=int, default=9,
                         help='v7: random training shift of the window, in bins (each side)')
+    # v9: pretrained trunk (scripts/pretrain_trunk.py)
+    parser.add_argument('--trunk-ckpt', dest='trunk_ckpt', default=None,
+                        help='v9: trunk_best.pt from pretrain_trunk.py, loaded into the DCNN trunk')
+    parser.add_argument('--freeze-trunk-epochs', dest='freeze_trunk_epochs', type=int, default=0,
+                        help='v9: trunk learning rate is 0 for the first N epochs (needs --sched cosine)')
     # v6b: tower trunk
     parser.add_argument('--tower-blocks', dest='tower_blocks', type=int, default=8,
                         help='v6b: number of dilated residual blocks at 32 bp')
@@ -144,6 +149,12 @@ def init_training(args):
     # Assign seed
     pl.seed_everything(args.run_seed, workers=True)
     pl_module = TrainModule(args)
+    if getattr(args, 'freeze_trunk_epochs', 0) > 0:
+        assert getattr(args, 'trunk_ckpt', None), '--freeze-trunk-epochs only makes sense with --trunk-ckpt'
+        assert getattr(args, 'sched', 'plateau') == 'cosine', '--freeze-trunk-epochs needs --sched cosine'
+    if getattr(args, 'trunk_ckpt', None):                # v9
+        from src.models.training.utils import load_pretrained_trunk
+        load_pretrained_trunk(pl_module.model, args.trunk_ckpt, getattr(args, 'trunk_norm', 'bn'))
 
     pl_trainer = get_trainer(args, csv_logger, early_stop_callback, checkpoint_callback, lr_monitor)
 

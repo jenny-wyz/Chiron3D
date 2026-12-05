@@ -249,7 +249,18 @@ class TrainModule(pl.LightningModule):
                 t = min(1.0, (ep - n_wu) / max(1, n_ep - 1 - n_wu))
                 return 0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * t))
             print(f'[configure_optimizers] cosine schedule: warmup {n_wu} epochs, 1% of LR at epoch {n_ep - 1}')
-            sched = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
+            n_fr = int(getattr(self.args, 'freeze_trunk_epochs', 0) or 0)   # v9
+            if n_fr > 0:
+                assert len(params) == 4, f'expected head(2) + trunk(2) parameter groups, got {len(params)}'
+                def trunk_factor(ep):                    # 0 while frozen, then 1/3, 2/3, 1 of the normal factor
+                    if ep < n_fr:
+                        return 0.0
+                    return lr_factor(ep) * min(1.0, (ep - n_fr + 1) / 3)
+                print(f'[configure_optimizers] v9: trunk lr = 0 for the first {n_fr} epochs, then ramps up')
+                sched = torch.optim.lr_scheduler.LambdaLR(
+                    optimizer, [lr_factor, lr_factor, trunk_factor, trunk_factor])
+            else:
+                sched = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
             return {'optimizer': optimizer,
                     'lr_scheduler': {'scheduler': sched, 'interval': 'epoch', 'frequency': 1}}
 

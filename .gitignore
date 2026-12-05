@@ -27,3 +27,4 @@ oe_dump_dcnn_v3a_chrX_w138.png
 results/
 
 *patch*
+*.bak*

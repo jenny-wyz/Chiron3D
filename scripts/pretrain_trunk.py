@@ -44,11 +44,28 @@ HELD_OUT = {"chrX": "test", "chr2L": "val"}
 
 
 # ----------------------------------------------------------------------------- model
+def bn_to_gn(module):
+    """BatchNorm1d -> GroupNorm(1, C), keeping weight/bias. Same as convert_bn_to_gn_keep_affine in
+    src/models/training/utils.py, which Chiron3D applies to the trunk for --trunk-norm gn (v7 recipe)."""
+    n = 0
+    for name, child in module.named_children():
+        if isinstance(child, nn.BatchNorm1d):
+            gn = nn.GroupNorm(num_groups=1, num_channels=child.num_features, eps=child.eps)
+            with torch.no_grad():
+                gn.weight.copy_(child.weight); gn.bias.copy_(child.bias)
+            setattr(module, name, gn); n += 1
+        else:
+            n += bn_to_gn(child)
+    return n
+
+
 class TrunkClassifier(nn.Module):
-    def __init__(self, n_tracks, flank, dropout_head=0.2):
+    def __init__(self, n_tracks, flank, dropout_head=0.2, trunk_norm="bn"):
         super().__init__()
         from src.models.model.dcnn_trunk import DCNNTrunk
         self.trunk = DCNNTrunk(asap_ckpt=None, dropout=0.1, use_checkpoint=False)
+        if trunk_norm == "gn":
+            print(f"[model] trunk BatchNorm -> GroupNorm: {bn_to_gn(self.trunk)} layers")
         self.lo, self.hi = flank // 2, flank // 2 + WIN // 2          # middle 500 positions (2 bp each)
         self.drop = nn.Dropout(dropout_head)
         self.head = nn.Linear(self.trunk.out_channels, n_tracks)
@@ -174,6 +191,8 @@ def main():
     ap.add_argument("--labels", required=True, help="npz from make_labels.py (use --stride 200 for training)")
     ap.add_argument("--out", required=True, help="output directory")
     ap.add_argument("--drop-tracks", nargs="*", default=[], help="track names to leave out, e.g. ATAC")
+    ap.add_argument("--trunk-norm", default="bn", choices=["bn", "gn"],
+                    help="must match the Chiron3D run that will load this trunk (v7 recipe uses gn)")
     ap.add_argument("--flank", type=int, default=512, help="bp of context on each side of the 1 kb window")
     ap.add_argument("--epochs", type=int, default=12)
     ap.add_argument("--batch", type=int, default=256)
@@ -198,7 +217,7 @@ def main():
     G_t = torch.as_tensor(G, device=dev); gstart_t = torch.as_tensor(gstart, device=dev)
     Y_t = torch.as_tensor(Y, dtype=torch.float32, device=dev)
 
-    model = TrunkClassifier(len(tracks), a.flank).to(dev)
+    model = TrunkClassifier(len(tracks), a.flank, trunk_norm=a.trunk_norm).to(dev)
     n_par = sum(p.numel() for p in model.trunk.parameters())
     print(f"[setup] trunk parameters {n_par:,}; tracks {tracks}")
 
@@ -231,6 +250,8 @@ def main():
             sys.exit(f"--resume given but {last} does not exist")
         ck = torch.load(last, map_location=dev, weights_only=False)
         assert ck["tracks"] == tracks, "label tracks differ from the run being resumed"
+        has_bn = any("running_mean" in k for k in ck["model"])
+        assert has_bn == (a.trunk_norm == "bn"), "--trunk-norm differs from the run being resumed"
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
         start_ep, best, bad, step = ck["epoch"] + 1, ck["best"], ck["bad"], ck["step"]
         print(f"[resume] continuing at epoch {start_ep + 1}, best val AUPRC so far {best:.4f}")
@@ -292,7 +313,7 @@ def main():
 
     # ---- final: reload the best trunk into a FRESH DCNNTrunk (strict), score chrX once ----
     ck = torch.load(os.path.join(a.out, "trunk_best.pt"), map_location=dev, weights_only=False)
-    fresh = TrunkClassifier(len(tracks), a.flank).to(dev)
+    fresh = TrunkClassifier(len(tracks), a.flank, trunk_norm=ck["args"].get("trunk_norm", "bn")).to(dev)
     fresh.trunk.load_state_dict(ck["trunk"], strict=True)
     fresh.head.load_state_dict(ck["head"], strict=True)
     roc, prc = evaluate(fresh, G_t, gstart_t, Y, idx["test"], a, dev)

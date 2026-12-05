@@ -68,6 +68,32 @@ def convert_bn_to_gn_keep_affine(module):
     return n
 
 
+def load_pretrained_trunk(model, path, trunk_norm):
+    """v9: copy a trunk pretrained by scripts/pretrain_trunk.py into model.trunk (strict)."""
+    import os, sys
+    if not hasattr(model, 'trunk'):
+        sys.exit('[v9] --trunk-ckpt needs --trunk dcnn')
+    if not os.path.exists(path):
+        sys.exit(f'[v9] --trunk-ckpt file not found: {path}')
+    ck = torch.load(path, map_location='cpu', weights_only=False)
+    if 'trunk' not in ck:
+        sys.exit(f'[v9] {path} is not a pretrain_trunk.py file (keys: {list(ck)})')
+    ck_norm = ck.get('args', {}).get('trunk_norm', 'bn')
+    if ck_norm != trunk_norm:
+        sys.exit(f'[v9] the pretrained trunk uses {ck_norm} but this run has --trunk-norm {trunk_norm}. '
+                 f'Use the trunk pretrained with --trunk-norm {trunk_norm}.')
+    model.trunk.load_state_dict(ck['trunk'], strict=True)
+    model.trunk_from_scratch = False                     # -> trunk lr 1e-4 in get_learnable_params
+    k = next(iter(ck['trunk']))
+    same = torch.equal(model.trunk.state_dict()[k].cpu(), ck['trunk'][k])
+    assert same, '[v9] trunk weights differ from the file right after loading'
+    n = sum(v.numel() for v in ck['trunk'].values())
+    test = ck.get('test_auprc', {})
+    mean_ap = sum(test.values()) / len(test) if test else float('nan')
+    print(f'[v9] pretrained trunk loaded from {path}: {len(ck["trunk"])} tensors, {n:,} values, norm={ck_norm}, '
+          f'pretrain epoch {ck.get("epoch")}, tracks {ck.get("tracks")}, chrX AUPRC mean {mean_ap:.3f}')
+
+
 def set_lora(model):
     lora_config = LoraConfig(
         target_modules=r"^borzoi\.(?!separable\d+).*conv_layer|^borzoi\..*to_q|^borzoi\..*to_v|^borzoi\.transformer\.\d+\.1\.fn\.1|^borzoi\.transformer\.\d+\.1\.fn\.4"

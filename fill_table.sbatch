@@ -37,6 +37,9 @@ DUMPS=(
   v7r_recipe=dump_dcnn_v7r_recipe_chrX
   v7r_rc=dump_dcnn_v7r_rc_chrX
   v7r_reg=dump_dcnn_v7r_reg_chrX
+  v9_mean=dump_dcnn_v9_mean_chrX
+  v9_max=dump_dcnn_v9_max_chrX
+  v9_max_scratch=dump_dcnn_v9_max_scratch_chrX
 )
 # ---------------------------------------------------------------------------------------------------
 

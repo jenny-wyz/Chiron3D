@@ -14,3 +14,5 @@ python3 scripts/compare_versions.py \
   --version v6a_max=dump_dcnn_v6a_max \
   --version v5a=dump_dcnn_v5a_fix \
   --version v8=dump_dcnn_v8_w1
+
+# check output: path/
